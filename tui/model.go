@@ -102,6 +102,7 @@ type Model struct {
 	appliers []apply.Applier
 	results  []apply.Result
 	applying bool
+	applyTop int // first result row on screen; the list scrolls when it outgrows the window
 	events   chan apply.Result
 	err      error
 }
@@ -228,8 +229,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		case screenApply:
+			// Scrolling is only looking, so it works mid-switch too.
+			if top, ok := m.scrollApply(msg.String()); ok {
+				m.applyTop = top
+				return m, nil
+			}
 			if m.applying {
-				break // no keys mid-switch: half a theme is worse than waiting
+				break // no leaving mid-switch: half a theme is worse than waiting
 			}
 			switch msg.String() {
 			case "q", "ctrl+c":
@@ -245,6 +251,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		r := apply.Result(msg)
 		if r.Index >= 0 && r.Index < len(m.results) {
 			m.results[r.Index] = r
+			if r.Status == apply.StatusRunning {
+				m.applyTop = m.followApply(r.Index)
+			}
 		}
 		return m, waitForResult(m.events)
 
@@ -266,6 +275,7 @@ func (m Model) startApply(t theme.Theme) (tea.Model, tea.Cmd) {
 		m.results[i] = apply.Result{Index: i, Name: a.Name(), Status: apply.StatusPending}
 	}
 	m.screen = screenApply
+	m.applyTop = 0
 	m.applying = true
 	m.err = nil
 	m.events = make(chan apply.Result)
@@ -452,18 +462,99 @@ func (m Model) listFooter() string {
 	return m.wrapHints(parts)
 }
 
+// applyRows is how many result rows fit between the apply screen's header and
+// footer. The body opens with one blank line, which is not a row.
+func (m Model) applyRows() int {
+	if m.height <= 0 {
+		return len(m.results) // no size yet: nothing to scroll against
+	}
+	return max(m.height-lipgloss.Height(m.applyHeader())-lipgloss.Height(m.applyFooter())-1, 1)
+}
+
+// clampApply keeps top inside the list: never past the row that puts the last
+// result on the bottom line, never above the first.
+func (m Model) clampApply(top int) int {
+	return max(min(top, len(m.results)-m.applyRows()), 0)
+}
+
+// scrollApply maps a key to a new first row; ok is false for keys that do not
+// scroll.
+func (m Model) scrollApply(key string) (top int, ok bool) {
+	rows := m.applyRows()
+	switch key {
+	case "up", "k":
+		top = m.applyTop - 1
+	case "down", "j":
+		top = m.applyTop + 1
+	case "pgup", "ctrl+u":
+		top = m.applyTop - rows
+	case "pgdown", "ctrl+d", " ":
+		top = m.applyTop + rows
+	case "home", "g":
+		top = 0
+	case "end", "G":
+		top = len(m.results)
+	default:
+		return m.applyTop, false
+	}
+	return m.clampApply(top), true
+}
+
+// followApply returns the first row that keeps result i on screen, moving as
+// little as possible — the view follows the target being applied.
+func (m Model) followApply(i int) int {
+	top, rows := m.applyTop, m.applyRows()
+	switch {
+	case i < top:
+		top = i
+	case i >= top+rows:
+		top = i - rows + 1
+	}
+	return m.clampApply(top)
+}
+
+// applyOverflows reports whether the results outgrow the window.
+func (m Model) applyOverflows() bool {
+	return m.height > 0 && len(m.results) > m.applyRows()
+}
+
+func (m Model) applyHeader() string {
+	s := m.styles
+	return s.Title.Render("themer") + " " + s.HeaderMeta.Render("Switching to "+m.target.Name)
+}
+
+// applyFooter says whether the switch is still running, and offers scrolling
+// once there is something below or above the window. Its height cannot depend
+// on the scroll position, or applyRows would chase its own tail.
+func (m Model) applyFooter() string {
+	s := m.styles
+	if m.applying {
+		return s.Muted.Render("applying…")
+	}
+	return m.wrapHints([]string{
+		m.hintButton("↑/↓", "scroll"),
+		m.hintButton("enter/esc", "back"),
+		m.hintButton("q", "quit"),
+	})
+}
+
 // viewApply renders the per-target status list: the chip up top, one marker per
 // applier coloured by its outcome, and a bottom-edge footer that says whether
-// the switch is still running.
+// the switch is still running. The rows scroll; the header says where the
+// window is once they do not all fit.
 func (m Model) viewApply() string {
 	s := m.styles
 
-	header := s.Title.Render("themer") + " " +
-		s.HeaderMeta.Render("Switching to "+m.target.Name)
+	header := m.applyHeader()
+	top, rows := m.clampApply(m.applyTop), m.applyRows()
+	end := min(top+rows, len(m.results))
+	if m.applyOverflows() {
+		header += " " + s.Muted.Render(fmt.Sprintf("%d–%d / %d", top+1, end, len(m.results)))
+	}
 
 	var b strings.Builder
 	b.WriteString("\n")
-	for _, r := range m.results {
+	for _, r := range m.results[top:end] {
 		var mark, note string
 		switch r.Status {
 		case apply.StatusPending:
@@ -477,18 +568,15 @@ func (m Model) viewApply() string {
 		case apply.StatusFailed:
 			mark, note = s.Err.Render(s.Icons.Error), s.Err.Render(r.Note)
 		}
-		fmt.Fprintf(&b, "  %s %-16s %s\n", mark, r.Name, note)
+		row := fmt.Sprintf("  %s %-16s %s", mark, r.Name, note)
+		if m.width > 0 {
+			// One result, one line: a note wider than the window would wrap in
+			// the terminal, and the rows counted here would stop matching the
+			// rows on screen — the footer is what gets pushed off.
+			row = lipgloss.NewStyle().MaxWidth(m.width).Render(row)
+		}
+		b.WriteString(row + "\n")
 	}
 	body := strings.TrimRight(b.String(), "\n")
-
-	var footer string
-	if m.applying {
-		footer = s.Muted.Render("applying…")
-	} else {
-		footer = m.wrapHints([]string{
-			m.hintButton("enter/esc", "back"),
-			m.hintButton("q", "quit"),
-		})
-	}
-	return m.frame(header, body, footer)
+	return m.frame(header, body, m.applyFooter())
 }
